@@ -6,8 +6,9 @@
 and correlating Syslog errors with nearby Git commits.
 
 Target characteristics:
-- process large files through `memmap2`;
-- read and split lines in parallel through `rayon`;
+- handle large files with bounded memory use and low per-line allocation;
+- use `memmap2` and `rayon` where they fit the workload and their trade-offs
+  have been considered;
 - keep hot paths allocation-light;
 - provide deterministic and readable text/ANSI output.
 
@@ -33,12 +34,15 @@ Preserve the existing module responsibilities:
 Run commands from the repository root:
 
 ```bash
-cargo test
 cargo fmt
 cargo fmt --check
+cargo test
 cargo clippy --all-targets -- -D warnings
 cargo run -- --help
 ```
+
+`cargo fmt` applies formatting; `cargo fmt --check` verifies it without
+changing files. Run the latter with the test and lint checks before submitting.
 
 Typical CLI checks:
 
@@ -61,26 +65,44 @@ For a behavioral change, also run the complete command set above.
 
 - Use edition `2024`.
 - Keep dependency changes minimal and explicitly justified.
-- Use idiomatic Rust and standard types unless they worsen latency or memory use.
-- Handle errors explicitly instead of silently converting failures into success.
-- Do not use `unwrap()` in production paths unless a clear invariant makes it safe.
-- Do not change public types or CLI flag names without a requirement and a README update.
+- Prefer clear, idiomatic Rust and standard types. Choose more complex or
+  specialized approaches only when they address a demonstrated need.
+- Represent recoverable failures with `Result` and propagate them with `?` or
+  handle them explicitly. Do not silently discard errors or turn invalid input
+  into a successful default. For CLI input, report invalid values clearly and
+  exit unsuccessfully.
+- Use `expect` (or, where appropriate, `unwrap`) only when a nearby, clear
+  invariant makes failure a programming error rather than a recoverable one.
+  Avoid panics for ordinary input and I/O failures; tests may use `unwrap`.
+- Treat CLI arguments, output, and exit status as user-facing interfaces.
+  Change them only when required, and update the README and tests accordingly.
 - Do not remove or modify unrelated local changes.
-- Preserve thread safety for parallel output and shared state.
+- Keep shared state thread-safe. Preserve deterministic output when processing
+  in parallel; collect or order results before writing if iteration order is
+  unspecified.
 
 ## Performance Practices
 
-- Keep counters in Rayon parallel scans atomic or otherwise lock-free.
+- Do not require atomics for every counter in Rayon scans. Prefer per-worker
+  accumulation with `fold`/`reduce` when practical; use shared atomics only
+  when justified by the operation and measurements.
 - Avoid collecting complete strings or copies of each journal line without need.
-- In `filter.rs`, perform byte-level matching with `&[u8]` and do not convert the line
-  to `String`.
-- When changing the parser, account for UTF-8 and never index a byte slice that may
-  split a Unicode character boundary.
-- Memory-map only open files that will remain unchanged during scanning.
+- In `filter.rs`, perform byte-level matching with `&[u8]`; do not allocate a
+  `String` per line just to search it.
+- When slicing a `str`, use valid UTF-8 character boundaries. Byte slices
+  (`&[u8]`) may be indexed at any byte boundary; validate UTF-8 before treating
+  input as text. For fixed-format text, validate the expected ASCII prefix or
+  use checked string slicing rather than assuming arbitrary input has boundaries
+  at particular byte offsets.
+- File-backed `memmap2` mappings are `unsafe`: the mapped file must not be
+  modified or truncated by this process or another while the mapping is used.
+  Keeping a `File` open does not by itself guarantee immutability. Document the
+  safety assumptions next to each mapping and use another I/O strategy if they
+  cannot be met.
 - Do not regenerate large `inputs/*.log` files in normal tests.
 - Use the small example files or unit tests for normal validation.
-- Measure release-build impact before replacing simple structures with more complex
-  allocation optimization.
+- Measure representative release-build workloads before introducing complex
+  optimizations; prefer the simplest implementation that meets measured needs.
 
 ## Parsing and Models
 
@@ -98,12 +120,12 @@ For a behavioral change, also run the complete command set above.
 ## Tests
 
 - Add `#[cfg(test)] mod tests` beside the module being changed.
-- Cover happy paths, empty input, malformed input, timestamp boundaries, and
-  case sensitivity where filtering is relevant.
+- Test the changed behavior and its meaningful edge cases, such as empty or
+  malformed input, timestamp boundaries, or case sensitivity when relevant.
 - Name tests after behavior, for example `test_correlate_incidents_found`.
 - Test visible behavior and edge cases rather than implementation constants.
 - Verify ANSI formatting, line order, and empty reports for UI changes.
-- Keep parallel output thread-safe.
+- Verify output ordering when parallel processing can affect visible order.
 - Do not commit generated large journal files.
 
 ## CLI Compatibility
